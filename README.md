@@ -6,7 +6,7 @@ Page: https://chlupacthebosmer.github.io/pivko-2026/
 
 ## What's in it
 
-The Scenes tab has the 20 shots of the original montage, grouped into the 12 scenes from our scouting doc, with the keyframes we kept. Each keyframe shows its time in the clip, its time inside the shot and the gap since the previous keyframe. The Animatic button plays a shot's keyframes at their real timing.
+The Scenes tab has the 20 shots of the original montage, grouped into the 12 scenes from our scouting doc, with the keyframes we kept. Each keyframe shows its time in the clip, its time inside the shot and the gap since the previous keyframe. The Animatic button plays the shot at its real timing, using every 10th frame plus the keyframes. Keyframes have an amber border in the player, on the time axis and in the panels.
 
 The Map tab puts the candidate Prague locations for the outdoor scenes on a map, with Street View references and Google Maps links. You can filter by scene, show only the optimal locations, or show only the final picks. Tap Final on a location to pick it, then Share picks to send your picks to the others as a link.
 

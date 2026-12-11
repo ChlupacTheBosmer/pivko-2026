@@ -14,7 +14,7 @@ const reducedMq = matchMedia("(prefers-reduced-motion: reduce)");
 const KEY_STORE = "pivko:key", STATE_STORE = "pivko:state";
 
 let KEY = null, M = null;
-const state = { finals: {}, hidden: [], mode: "all", tab: "board" };
+const state = { finals: {}, hidden: [], mode: "all", tab: "board", order: null, start: null };
 
 /* ---------- Crypto ---------- */
 const b64 = { to: b => btoa(String.fromCharCode(...new Uint8Array(b))), from: s => Uint8Array.from(atob(s), c => c.charCodeAt(0)) };
@@ -62,8 +62,9 @@ async function cacheForOffline() {
   try {
     await navigator.serviceWorker.register("sw.js");
     const files = ["./", "index.html", "app.js", "app.css", "c/m.bin", "c/k.json",
-      "https://unpkg.com/leaflet@1.9.4/dist/leaflet.css", "https://unpkg.com/leaflet@1.9.4/dist/leaflet.js", ...M.shots.flatMap(s => s.keys.map(k => `c/${k.img}.bin`)),
-      ...M.scenes.filter(s => s.streetview).map(s => `c/${s.streetview}.bin`)];
+      "https://unpkg.com/leaflet@1.9.4/dist/leaflet.css", "https://unpkg.com/leaflet@1.9.4/dist/leaflet.js", ...M.shots.flatMap(s => [...s.keys, ...(s.frames || [])].map(k => `c/${k.img}.bin`)),
+      ...M.scenes.filter(s => s.streetview).map(s => `c/${s.streetview}.bin`),
+      ...M.scenes.flatMap(s => s.locations || []).filter(l => l.streetview).map(l => `c/${l.streetview}.bin`)];
     const cache = await caches.open("pivko-content");
     const have = new Set((await cache.keys()).map(r => r.url));
     await cache.addAll(files.filter(f => !have.has(new URL(f, location.href).href)));
@@ -118,21 +119,99 @@ function loadState() {
   const h = new URLSearchParams(location.hash.slice(1));
   const picks = h.get("picks");
   if (picks) {
-    const ids = new Set(picks.split(".")), before = { ...state.finals };
+    const ids = new Set(picks.split(".")), before = { finals: { ...state.finals }, order: state.order };
     state.finals = {};
     for (const sc of outdoor()) { const l = sc.locations.find(l => ids.has(l.id)); if (l) state.finals[sc.n] = l.id; }
+    const order = (h.get("order") || "").split(".").map(Number).filter(n => sceneOf(n)?.outdoor);
+    state.order = order.length ? order : null;
     saveState();
-    h.delete("picks");
+    h.delete("picks"); h.delete("order");
     history.replaceState(null, "", location.pathname + (h.toString() ? "#" + h : ""));
-    if (JSON.stringify(before) !== JSON.stringify(state.finals))
-      setTimeout(() => toast("Picks loaded from the shared link", () => { state.finals = before; saveState(); refreshControls(); }), 300);
+    if (JSON.stringify(before) !== JSON.stringify({ finals: state.finals, order: state.order }))
+      setTimeout(() => toast("Picks and route loaded from the shared link", () => { Object.assign(state, before); saveState(); refreshControls(); }), 300);
   }
   if (h.get("tab") === "course") state.tab = "course";
 }
-const saveState = () => localStorage.setItem(STATE_STORE, JSON.stringify({ finals: state.finals, hidden: state.hidden, mode: state.mode }));
+const saveState = () => localStorage.setItem(STATE_STORE, JSON.stringify({ finals: state.finals, hidden: state.hidden, mode: state.mode, order: state.order, start: state.start }));
 const outdoor = () => M.scenes.filter(s => s.outdoor);
 const sceneOf = n => M.scenes.find(s => s.n === n);
 const ink = sc => (darkMq.matches ? sc.inkDark : sc.ink) || "currentColor";
+// Route: the order the crew travels between final picks. Film order until someone changes it.
+const routeOrder = () => {
+  const film = outdoor().map(s => s.n), o = (state.order || []).filter(n => film.includes(n));
+  return [...o, ...film.filter(n => !o.includes(n))];
+};
+const routeStops = () => routeOrder().filter(n => !state.hidden.includes(n) && state.finals[n]).map(n => locById(state.finals[n]));
+const metres = (a, b) => { // haversine
+  const r = Math.PI / 180, x = Math.sin((b.lat - a.lat) * r / 2) ** 2 + Math.cos(a.lat * r) * Math.cos(b.lat * r) * Math.sin((b.lng - a.lng) * r / 2) ** 2;
+  return 12742000 * Math.asin(Math.sqrt(x));
+};
+const routeLength = () => { const p = [state.start, ...routeStops().map(s => s[1])].filter(Boolean); return p.slice(1).reduce((d, q, i) => d + metres(p[i], q), 0); };
+// Shortest open path through the stops from a start point.
+// ponytail: brute force, fine for the 5 outdoor scenes (120 orders); needs a heuristic past about 9 stops.
+function shortest(stops, start) {
+  let best = stops, bestD = Infinity;
+  const walk = (rest, path, d, at) => {
+    if (d >= bestD) return;
+    if (!rest.length) { best = path; bestD = d; return; }
+    rest.forEach((s, i) => walk(rest.filter((_, j) => j !== i), [...path, s], d + metres(at, s[1]), s[1]));
+  };
+  if (start) walk(stops, [], 0, start); else walk(stops.slice(1), [stops[0]], 0, stops[0][1]);
+  return best;
+}
+function setRoute(firstScenes) { // the given scenes first, every other scene keeps its place after them
+  state.order = [...firstScenes, ...routeOrder().filter(n => !firstScenes.includes(n))];
+  saveState(); refreshControls();
+}
+function moveStop(n, dir) {
+  const shown = routeOrder().filter(x => !state.hidden.includes(x)), i = shown.indexOf(n), j = i + dir;
+  if (j < 0 || j >= shown.length) return;
+  [shown[i], shown[j]] = [shown[j], shown[i]];
+  state.order = routeOrder().map(x => (state.hidden.includes(x) ? x : shown.shift()));
+  saveState(); refreshControls();
+  ($(`[data-move="${n}"][data-dir="${dir}"]:not([disabled])`) || $(`[data-move="${n}"]:not([disabled])`))?.focus();
+}
+async function routeFromHere() {
+  const stops = routeStops();
+  if (!stops.length) return toast("Pick final locations first");
+  const btn = $("#nearestBtn"); btn.disabled = true;
+  const pos = await new Promise(res => navigator.geolocation
+    ? navigator.geolocation.getCurrentPosition(p => res(p.coords), () => res(null), { enableHighAccuracy: true, timeout: 10000, maximumAge: 60000 })
+    : res(null));
+  const before = { order: state.order, start: state.start };
+  if (pos) state.start = { lat: +pos.latitude.toFixed(5), lng: +pos.longitude.toFixed(5) };
+  const best = shortest(stops, state.start);
+  setRoute(best.map(s => s[0].n));
+  const msg = pos ? "Shortest route from your location"
+    : state.start ? "Couldn't get your location, so the route starts from the last saved start"
+    : `Couldn't get your location, so the route starts at scene ${best[0][0].n}`;
+  toast(msg, () => { Object.assign(state, before); saveState(); refreshControls(); });
+  if (map && state.start) fitVisible();
+}
+function renderRoute() {
+  const el = $("#route");
+  if (!el) return;
+  const shown = routeOrder().filter(n => !state.hidden.includes(n)), stops = routeStops();
+  if (!stops.length) { el.hidden = true; return; }
+  el.hidden = false;
+  let k = 0;
+  const km = routeLength() / 1000;
+  el.innerHTML = `<div class="route-head"><h3 id="routeH">Route</h3>${stops.length + (state.start ? 1 : 0) > 1 ? `<span class="route-len">${km.toFixed(1)} km in a straight line</span>` : ""}</div>
+    ${state.start ? `<p class="route-start"><span class="start-mark" aria-hidden="true"></span>Starts from your location<button class="link-btn" data-clear-start>Remove</button></p>` : ""}
+    <ol class="route-list">${shown.map((n, i) => {
+      const sc = sceneOf(n), id = state.finals[n];
+      return `<li class="${id ? "" : "no-final"}" style="--c:${ink(sc)}">
+        <span class="route-k">${id ? ++k : ""}</span><span class="dot"></span>
+        <span class="route-name">${id ? `<b class="mono">${esc(id)}</b> ` : ""}${esc(sc.name)}${id ? "" : `<small>No final yet, not on the route</small>`}</span>
+        <button class="icon-btn" data-move="${n}" data-dir="-1" aria-label="Move scene ${n} earlier" ${i ? "" : "disabled"}>${icon("arrow-up")}</button>
+        <button class="icon-btn" data-move="${n}" data-dir="1" aria-label="Move scene ${n} later" ${i < shown.length - 1 ? "" : "disabled"}>${icon("arrow-down")}</button>
+      </li>`;
+    }).join("")}</ol>
+    <div class="route-actions">
+      <button class="btn" id="nearestBtn">${icon("navigation-arrow")}Shortest from my location</button>
+      ${state.order ? `<button class="btn" id="filmOrderBtn">Film order</button>` : ""}
+    </div>`;
+}
 const locById = id => { for (const sc of outdoor()) for (const l of sc.locations) if (l.id === id) return [sc, l]; return []; };
 
 let toastTimer, toastUndo = null;
@@ -175,6 +254,7 @@ function refreshControls() {
   }
   if (map) drawCourse();
   renderSheetHint();
+  renderRoute();
 }
 
 /* ---------- Storyboard ---------- */
@@ -192,7 +272,10 @@ function renderBoard() {
         <div class="scene-meta">${range} · <span class="mono">${tc(t0)} to ${tc(t1)}</span> · <span class="mono">${s3(t1 - t0)} s</span></div>
       </div>
       ${sc.outdoor ? `<div class="where">
-        ${sc.streetview ? `<figure class="sv"><div class="img">${encImg(sc.streetview, `Street View of the planned location for scene ${sc.n}`)}</div><figcaption>Street View, from the scouting doc</figcaption></figure>` : ""}
+        <div class="svs">
+          ${sc.streetview ? `<figure class="sv"><div class="img">${encImg(sc.streetview, `Street View of the planned location for scene ${sc.n}`)}</div><figcaption>Street View, from the scouting doc</figcaption></figure>` : ""}
+          ${sc.locations.filter(l => l.streetview).map(l => `<figure class="sv"><div class="img">${encImg(l.streetview, `Location ${l.id}, ${l.place}`)}</div><figcaption><b class="mono">${esc(l.id)}</b> ${esc(l.place)}</figcaption></figure>`).join("")}
+        </div>
         <div>
           <span class="field-label">Locations</span>
           <ul class="ctl-list">${sc.locations.map(l => ctlRow(sc, l)).join("")}</ul>
@@ -248,7 +331,10 @@ function gotoScene(n) {
   $(`#scene-${n}`)?.scrollIntoView({ behavior: reducedMq.matches ? "auto" : "smooth", block: "start" });
 }
 
-/* ---------- Animatic: keyframes at their real timing ---------- */
+/* ---------- Animatic: every 10th frame plus the keyframes, at their real timing ---------- */
+// One time-sorted sequence per shot; key is the keyframe index, or -1 for an in-between frame.
+const seqOf = s => s.seq || (s.seq = [...s.keys.map((k, i) => ({ ...k, key: i })), ...(s.frames || []).map(f => ({ ...f, key: -1 }))].sort((a, b) => a.t - b.t));
+function seqAt(s, t) { const q = seqOf(s); let i = 0; while (i + 1 < q.length && q[i + 1].t <= t + 1e-6) i++; return i; }
 const anim = { shot: null, el: null, t: 0, playing: false, raf: 0, last: 0, i: -1 };
 function openViewer(n, keyIndex = 0, play = false) {
   if (anim.shot && anim.shot.n !== n) closeViewer();
@@ -259,7 +345,7 @@ function openViewer(n, keyIndex = 0, play = false) {
     v.innerHTML = `<div class="frame"><img alt=""><span class="pnum"></span></div>
       <div class="timeline" tabindex="0" role="slider" aria-label="Position in shot ${s.n}" aria-valuemin="0" aria-valuemax="${s3(span)}">
         <div class="track"></div>
-        ${s.keys.map((k, i) => `<button class="tick" tabindex="-1" data-tick="${i}" style="left:${((k.t - s.t0) / span) * 100}%" aria-label="Keyframe ${i + 1}"></button>`).join("")}
+        ${s.keys.map((k, i) => `<span class="tick" aria-hidden="true" data-tick="${i}" style="left:${((k.t - s.t0) / span) * 100}%"></span>`).join("")}
         <div class="playhead"></div>
       </div>
       <div class="v-row">
@@ -277,7 +363,7 @@ function openViewer(n, keyIndex = 0, play = false) {
       </div>`;
     v.hidden = false;
     bindTimeline($(".timeline", v));
-    s.keys.forEach(k => imgURL(k.img)); // preload the whole shot
+    seqOf(s).forEach(k => imgURL(k.img)); // preload the whole shot
   }
   $(`[data-animatic="${n}"]`).setAttribute("aria-expanded", "true");
   seek(s.keys[keyIndex]?.t ?? s.t0);
@@ -298,14 +384,16 @@ function keyAt(s, t) { let i = 0; while (i + 1 < s.keys.length && s.keys[i + 1].
 function seek(t) {
   const s = anim.shot, v = $(".viewer", anim.el), span = s.t1 - s.t0;
   anim.t = Math.min(Math.max(t, s.t0), s.t1);
-  const i = keyAt(s, anim.t);
-  if (i !== anim.i) {
-    anim.i = i;
-    const k = s.keys[i], img = $(".frame img", v);
-    imgURL(k.img).then(u => { if (anim.shot === s && anim.i === i) img.src = u; });
-    img.alt = `Shot ${s.n}, keyframe ${i + 1}, ${tc(k.t)} in the clip`;
-    $(".pnum", v).textContent = `${s.n}.${i + 1}`;
-    $('[data-r="key"]', v).textContent = `${i + 1} of ${s.keys.length}`;
+  const n = seqAt(s, anim.t), k = seqOf(s)[n], i = k.key;
+  if (n !== anim.i) {
+    anim.i = n;
+    const img = $(".frame img", v), before = keyAt(s, k.t), onKey = i >= 0;
+    imgURL(k.img).then(u => { if (anim.shot === s && anim.i === n) img.src = u; });
+    img.alt = onKey ? `Shot ${s.n}, keyframe ${i + 1}, ${tc(k.t)} in the clip` : `Shot ${s.n}, frame ${k.f}, ${tc(k.t)} in the clip`;
+    $(".frame", v).classList.toggle("is-key", onKey);
+    $(".pnum", v).textContent = onKey ? `${s.n}.${i + 1}` : `#${k.f}`;
+    $('[data-r="key"]', v).textContent = onKey ? `${i + 1} of ${s.keys.length}`
+      : k.t < s.keys[0]?.t ? `Before 1` : before + 1 < s.keys.length ? `Between ${before + 1} and ${before + 2}` : `After ${before + 1}`;
     $$(".panel", anim.el).forEach((p, j) => j === i ? p.setAttribute("aria-current", "true") : p.removeAttribute("aria-current"));
     $$(".tick", v).forEach((b, j) => b.setAttribute("aria-current", j === i));
   }
@@ -315,7 +403,7 @@ function seek(t) {
   $('[data-r="in"]', v).textContent = `+${s3(anim.t - s.t0)} s`;
   const tl = $(".timeline", v);
   tl.setAttribute("aria-valuenow", s3(anim.t - s.t0));
-  tl.setAttribute("aria-valuetext", `${tc(anim.t)}, keyframe ${i + 1}`);
+  tl.setAttribute("aria-valuetext", i >= 0 ? `${tc(anim.t)}, keyframe ${i + 1}` : `${tc(anim.t)}, frame ${k.f}`);
 }
 function playAnim() {
   if (!anim.shot) return;
@@ -376,11 +464,11 @@ function initMap() {
   drawCourse();
   fitVisible();
 }
-function markerIcon(sc, l) {
+function markerIcon(sc, l, k) {
   const fin = state.finals[sc.n] === l.id, c = fin ? "var(--course)" : ink(sc);
   return L.divIcon({
     className: "ctl-icon", iconSize: [44, 44], iconAnchor: [22, 22], popupAnchor: [0, -16],
-    html: `<svg viewBox="-22 -22 44 44"><circle r="13" fill="none" style="stroke:var(--paper)" stroke-width="${fin ? 8 : 7}"/><circle r="13" fill="none" style="stroke:${c}" stroke-width="${fin ? 4.5 : 3}"/>${l.optimal ? `<circle r="4" style="fill:${c}"/>` : ""}<text x="16" y="-12" font-size="12" font-weight="700" font-family="ui-monospace, Menlo, monospace" style="fill:${fin ? "var(--course)" : "var(--ink)"};stroke:var(--paper)" stroke-width="3" paint-order="stroke">${l.id}</text></svg>`,
+    html: `<svg viewBox="-22 -22 44 44"><circle r="13" fill="none" style="stroke:var(--paper)" stroke-width="${fin ? 8 : 7}"/><circle r="13" fill="none" style="stroke:${c}" stroke-width="${fin ? 4.5 : 3}"/>${k ? `<text text-anchor="middle" dominant-baseline="central" font-size="14" font-weight="800" font-family="ui-monospace, Menlo, monospace" style="fill:${c}">${k}</text>` : l.optimal ? `<circle r="4" style="fill:${c}"/>` : ""}<text x="16" y="-12" font-size="12" font-weight="700" font-family="ui-monospace, Menlo, monospace" style="fill:${fin ? "var(--course)" : "var(--ink)"};stroke:var(--paper)" stroke-width="3" paint-order="stroke">${l.id}</text></svg>`,
   });
 }
 function visible(sc, l) {
@@ -389,16 +477,23 @@ function visible(sc, l) {
   if (state.mode === "final") return state.finals[sc.n] === l.id;
   return true;
 }
+let startMarker;
 function drawCourse() {
   if (!map) return;
+  const stops = routeStops(), seq = new Map(stops.map(([, l], i) => [l.id, i + 1]));
   for (const sc of outdoor()) for (const l of sc.locations) {
     const m = markers[l.id];
-    m.setIcon(markerIcon(sc, l));
+    m.setIcon(markerIcon(sc, l, seq.get(l.id)));
     if (visible(sc, l)) m.addTo(map); else m.remove();
   }
-  // The course: purple legs between final picks in scene order, cut at the circles like a printed course.
+  // The course: purple legs between final picks in route order, cut at the circles like a printed course.
+  // The start, when set, is the orienteering start triangle.
   courseLayer.clearLayers();
-  const legs = outdoor().filter(sc => !state.hidden.includes(sc.n) && state.finals[sc.n]).map(sc => locById(state.finals[sc.n])[1]);
+  startMarker?.remove(); startMarker = null;
+  if (state.start) startMarker = L.marker([state.start.lat, state.start.lng], { interactive: false, keyboard: false, icon: L.divIcon({
+    className: "ctl-icon", iconSize: [44, 44], iconAnchor: [22, 22],
+    html: `<svg viewBox="-22 -22 44 44"><path d="M0,-14 L12.1,7 L-12.1,7 Z" fill="none" style="stroke:var(--paper)" stroke-width="8" stroke-linejoin="round"/><path d="M0,-14 L12.1,7 L-12.1,7 Z" fill="none" style="stroke:var(--course)" stroke-width="4" stroke-linejoin="round"/></svg>` }) }).addTo(map);
+  const legs = [state.start, ...stops.map(s => s[1])].filter(Boolean);
   for (let i = 0; i + 1 < legs.length; i++) {
     const a = map.latLngToLayerPoint([legs[i].lat, legs[i].lng]), b = map.latLngToLayerPoint([legs[i + 1].lat, legs[i + 1].lng]);
     const d = b.subtract(a), len = Math.hypot(d.x, d.y);
@@ -411,6 +506,7 @@ function drawCourse() {
 function fitVisible() {
   let pts = [];
   for (const sc of outdoor()) for (const l of sc.locations) if (visible(sc, l)) pts.push([l.lat, l.lng]);
+  if (state.start && routeStops().length) pts.push([state.start.lat, state.start.lng]);
   if (!pts.length) return;
   // ponytail: outliers (> 4 km from the median) are left out of the fit so one far pin does not zoom out the whole city; they stay on the map
   const med = i => pts.map(p => p[i]).sort((a, b) => a - b)[pts.length >> 1], c = L.latLng(med(0), med(1));
@@ -430,7 +526,7 @@ function popupHTML(sc, l) {
     </div>`;
 }
 function renderSheet() {
-  $("#sheetBody").innerHTML = outdoor().map(sc => `<div class="cd-scene" style="--c:${ink(sc)}">
+  $("#sheetBody").innerHTML = `<section class="route" id="route" aria-labelledby="routeH" hidden></section>` + outdoor().map(sc => `<div class="cd-scene" style="--c:${ink(sc)}">
       <div class="cd-scene-head">
         <label><input type="checkbox" data-scene-toggle="${sc.n}" ${state.hidden.includes(sc.n) ? "" : "checked"}><span class="dot"></span><span><span class="num">${sc.n}</span> ${esc(sc.name)}</span></label>
         <a href="#scene-${sc.n}" data-goto-scene="${sc.n}">See scene</a>
@@ -445,6 +541,7 @@ function renderSheet() {
      <p class="cd-interior">Scenes 4 to 10 are interiors and have no map locations.</p>`;
   for (const b of $$("#modeSeg button")) b.setAttribute("aria-checked", b.dataset.mode === state.mode);
   renderSheetHint();
+  renderRoute();
 }
 function renderSheetHint() {
   const h = $("#cdHint");
@@ -483,8 +580,8 @@ function togglePick(id) {
 async function share() {
   const ids = outdoor().map(sc => state.finals[sc.n]).filter(Boolean);
   if (!ids.length) return toast("Pick a final location first");
-  const url = `${location.origin}${location.pathname}#tab=course&picks=${ids.join(".")}`;
-  if (navigator.share) { try { await navigator.share({ title: "Pivko 2026 final locations", url }); } catch {} return; }
+  const url = `${location.origin}${location.pathname}#tab=course&picks=${ids.join(".")}${state.order ? "&order=" + routeOrder().join(".") : ""}`;
+  if (navigator.share) { try { await navigator.share({ title: "Pivko 2026 final locations and route", url }); } catch {} return; }
   await navigator.clipboard.writeText(url);
   toast("Link copied");
 }
@@ -590,10 +687,14 @@ function setTab(tab) {
 
 /* ---------- Events ---------- */
 document.addEventListener("click", e => {
-  const t = e.target.closest("[data-retry],[data-undo],[data-pick],[data-show],[data-goto-scene],[data-animatic],.panel,[data-v],.chip,[role=tab],#modeSeg button,#shareBtn,#clearBtn");
+  const t = e.target.closest("[data-retry],[data-undo],[data-move],[data-clear-start],#nearestBtn,#filmOrderBtn,[data-pick],[data-show],[data-goto-scene],[data-animatic],.panel,[data-v],.chip,[role=tab],#modeSeg button,#shareBtn,#clearBtn");
   if (!t) return;
   if (t.hasAttribute("data-retry")) { const img = t.parentElement.querySelector("img"); t.remove(); img?.parentElement.classList.remove("failed"); return img && loadImg(img); }
   if (t.hasAttribute("data-undo")) { const u = toastUndo; toastUndo = null; $("#toast").classList.remove("show", "actionable"); return u?.(); }
+  if (t.dataset.move) return moveStop(+t.dataset.move, +t.dataset.dir);
+  if (t.id === "nearestBtn") return routeFromHere();
+  if (t.id === "filmOrderBtn") { const o = state.order; state.order = null; saveState(); refreshControls(); return toast("Route back in film order", () => { state.order = o; saveState(); refreshControls(); }); }
+  if (t.hasAttribute("data-clear-start")) { const st = state.start; state.start = null; saveState(); refreshControls(); return toast("Start removed", () => { state.start = st; saveState(); refreshControls(); }); }
   if (t.dataset.pick) return togglePick(t.dataset.pick);
   if (t.dataset.show) return showLocation(t.dataset.show);
   if (t.dataset.gotoScene) { e.preventDefault(); map?.closePopup(); return gotoScene(+t.dataset.gotoScene); }
