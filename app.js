@@ -163,7 +163,7 @@ function ctlRow(sc, l) {
     </div>
     <div class="ctl-actions">
       <button class="pick" data-pick="${l.id}" aria-pressed="${fin}" aria-label="${fin ? "Unmark" : "Mark"} ${l.id} as final location for scene ${sc.n}">Final</button>
-      <button class="icon-btn" data-show="${l.id}" aria-label="Show ${l.id} on the course map">${icon("map-pin")}</button>
+      <button class="icon-btn" data-show="${l.id}" aria-label="Show ${l.id} on the map">${icon("map-pin")}</button>
       <a class="icon-btn" href="${esc(l.url)}" target="_blank" rel="noopener" aria-label="Open ${l.id} in Google Maps">${icon("arrow-square-out")}</a>
     </div>
   </li>`;
@@ -426,14 +426,14 @@ function popupHTML(sc, l) {
     <div class="pop-actions">
       <button class="pick" data-pick="${l.id}" aria-pressed="${fin}">Final</button>
       <a class="btn" href="${esc(l.url)}" target="_blank" rel="noopener">${icon("arrow-square-out")}Maps</a>
-      <button class="btn" data-goto-scene="${sc.n}">Storyboard</button>
+      <button class="btn" data-goto-scene="${sc.n}">See scene</button>
     </div>`;
 }
 function renderSheet() {
   $("#sheetBody").innerHTML = outdoor().map(sc => `<div class="cd-scene" style="--c:${ink(sc)}">
       <div class="cd-scene-head">
         <label><input type="checkbox" data-scene-toggle="${sc.n}" ${state.hidden.includes(sc.n) ? "" : "checked"}><span class="dot"></span><span><span class="num">${sc.n}</span> ${esc(sc.name)}</span></label>
-        <a href="#scene-${sc.n}" data-goto-scene="${sc.n}">Storyboard</a>
+        <a href="#scene-${sc.n}" data-goto-scene="${sc.n}">See scene</a>
       </div>
       <ul class="ctl-list">${sc.locations.map(l => ctlRow(sc, l)).join("")}</ul>
     </div>`).join("") +
