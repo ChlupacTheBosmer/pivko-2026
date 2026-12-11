@@ -273,8 +273,8 @@ function renderBoard() {
       </div>
       ${sc.outdoor ? `<div class="where">
         <div class="svs">
-          ${sc.streetview ? `<figure class="sv"><div class="img">${encImg(sc.streetview, `Street View of the planned location for scene ${sc.n}`)}</div><figcaption>Street View, from the scouting doc</figcaption></figure>` : ""}
-          ${sc.locations.filter(l => l.streetview).map(l => `<figure class="sv"><div class="img">${encImg(l.streetview, `Location ${l.id}, ${l.place}`)}</div><figcaption><b class="mono">${esc(l.id)}</b> ${esc(l.place)}</figcaption></figure>`).join("")}
+          ${sc.streetview ? `<figure class="sv"><div class="img">${encImg(sc.streetview, `Street View of the planned location for scene ${sc.n}`)}</div><figcaption>${sc.streetviewLoc ? (l => `<b class="mono">${esc(l.id)}</b> ${esc(l.place)} · `)(sc.locations.find(l => l.id === sc.streetviewLoc)) : ""}Street View, from the scouting doc</figcaption></figure>` : ""}
+          ${sc.locations.filter(l => l.streetview).map(l => `<figure class="sv"><div class="img"${l.streetviewAspect ? ` style="aspect-ratio:${esc(l.streetviewAspect)}"` : ""}>${encImg(l.streetview, `Location ${l.id}, ${l.place}`)}</div><figcaption><b class="mono">${esc(l.id)}</b> ${esc(l.place)}</figcaption></figure>`).join("")}
         </div>
         <div>
           <span class="field-label">Locations</span>
